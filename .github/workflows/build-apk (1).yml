@@ -1,0 +1,79 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Preparer les fichiers du jeu et Three.js
+        run: |
+          mkdir -p www
+          if [ -f index.html ]; then cp index.html www/index.html; elif [ ! -f www/index.html ]; then echo "ERREUR : index.html introuvable"; exit 1; fi
+          if [ -d music ]; then mkdir -p www/music; cp -r music/. www/music/; fi
+          curl -fsSL -o www/three.min.js https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js
+          test -s www/three.min.js
+          grep -q REVISION www/three.min.js
+          ls -la www
+      - name: Integrer Three.js dans la page (jeu 100 pour cent hors ligne)
+        run: |
+          cat > inline.js <<'EOF'
+          const fs = require('fs');
+          let h = fs.readFileSync('www/index.html', 'utf8');
+          const t = fs.readFileSync('www/three.min.js', 'utf8').replace(/<\/script/gi, '<\\/script');
+          const threeRegex = /<script[^>]*src=["'][^"']*three(?:\.min)?\.js[^"']*["'][^>]*>\s*<\/script>/i;
+          if (threeRegex.test(h)) {
+            h = h.replace(threeRegex, () => '<script>' + t + '</script>');
+            console.log('Three.js integre dans la page :', Math.round(t.length / 1024), 'Ko');
+          } else {
+            h = h.replace(/<head[^>]*>/i, (m) => m + '\n<script>' + t + '</script>');
+            console.log('Balise script externe non trouvee, Three.js injecte en tete :', Math.round(t.length / 1024), 'Ko');
+          }
+          fs.writeFileSync('www/index.html', h);
+          EOF
+          node inline.js
+          grep -q REVISION www/index.html
+      - run: npm install
+      - run: npx cap add android
+      - name: Activer acceleration materielle et WebGL Android
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          sed -i 's/<activity /<activity android:screenOrientation="portrait" android:hardwareAccelerated="true" /' "$MANIFEST"
+          if ! grep -q 'android:hardwareAccelerated="true"' "$MANIFEST"; then
+            sed -i 's/<application /<application android:hardwareAccelerated="true" /' "$MANIFEST"
+          fi
+      - name: Installer l icone
+        run: |
+          ICON=""
+          for f in icon.png icon-1024.png icon-512.png app-icon.png logo.png; do
+            if [ -f "$f" ]; then ICON="$f"; break; fi
+          done
+          if [ -z "$ICON" ]; then ICON=$(ls *.png 2>/dev/null | head -1); fi
+          if [ -z "$ICON" ]; then echo "Aucune icone trouvee, icone par defaut conservee"; exit 0; fi
+          echo "Icone utilisee : $ICON"
+          sudo apt-get update && sudo apt-get install -y imagemagick
+          IM=$(command -v magick || command -v convert)
+          RES=android/app/src/main/res
+          rm -rf $RES/mipmap-anydpi-v26
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            D=${pair%%:*}
+            S=${pair##*:}
+            mkdir -p $RES/mipmap-$D
+            $IM "$ICON" -resize ${S}x${S}^ -gravity center -extent ${S}x${S} $RES/mipmap-$D/ic_launcher.png
+            cp $RES/mipmap-$D/ic_launcher.png $RES/mipmap-$D/ic_launcher_round.png
+          done
+      - run: npx cap sync android
+      - name: Construire l APK
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: juice-run-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
